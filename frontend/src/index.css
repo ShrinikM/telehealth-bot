@@ -47,6 +47,38 @@ body,
   gap: 14px;
 }
 
+.chatbox-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: auto;
+}
+
+.status-note {
+  font-size: 12px;
+  color: #5b7b9a;
+}
+
+.clear-btn {
+  padding: 4px 10px;
+  border: 1px solid #d6e8f7;
+  border-radius: 999px;
+  background: #f4f9fd;
+  color: #1b4f82;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.clear-btn:hover {
+  background: #e1f0fc;
+}
+
+.clear-btn:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+
 .messages {
   flex: 1;
   display: flex;
@@ -59,6 +91,7 @@ body,
 }
 
 .message {
+  white-space: pre-line;
   align-self: flex-end;
   max-width: 85%;
   padding: 10px 16px;

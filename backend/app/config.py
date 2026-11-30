@@ -32,11 +32,29 @@ class Settings:
     chat_max_sessions: int = 200
 
 
+def _resolve_model_path(raw_path: str | None) -> Path:
+    default_path = (BACKEND_DIR / "models" / "triage_pipeline.joblib").resolve()
+    cleaned = (raw_path or "").strip()
+    if not cleaned:
+        return default_path
+
+    candidate = Path(cleaned)
+    if candidate.is_absolute():
+        return candidate
+
+    backend_relative = (BACKEND_DIR / candidate).resolve()
+    if backend_relative.exists():
+        return backend_relative
+
+    repo_relative = (BACKEND_DIR.parent / candidate).resolve()
+    if repo_relative.exists():
+        return repo_relative
+
+    return backend_relative
+
+
 def load_settings() -> Settings:
-    raw_model_path = os.getenv("MODEL_PATH", "models/triage_pipeline.joblib").strip()
-    model_path = Path(raw_model_path)
-    if not model_path.is_absolute():
-        model_path = (BACKEND_DIR / model_path).resolve()
+    model_path = _resolve_model_path(os.getenv("MODEL_PATH"))
 
     timeout_raw = os.getenv("OLLAMA_TIMEOUT_SECONDS", "8.0").strip()
     try:
@@ -49,7 +67,7 @@ def load_settings() -> Settings:
         allowed_origins=_parse_origins(os.getenv("ALLOWED_ORIGINS")),
         ollama_enabled=_parse_bool(os.getenv("OLLAMA_ENABLED"), default=True),
         ollama_base_url=os.getenv("OLLAMA_BASE_URL", "http://localhost:11434").rstrip("/"),
-        ollama_model=os.getenv("OLLAMA_MODEL", "llama3.2").strip(),
+        ollama_model=os.getenv("OLLAMA_MODEL", "llama3.2:1b-instruct-q4_K_M").strip(),
         ollama_timeout_seconds=timeout_seconds,
     )
 

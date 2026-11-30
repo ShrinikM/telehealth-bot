@@ -11,22 +11,18 @@ from typing import Any
 import joblib
 
 DEFAULT_LABEL_MAPPING: dict[Any, str] = {
-    1: "High",
+    0: "Low",
+    1: "Medium",
     2: "High",
-    3: "Medium",
-    4: "Low",
-    5: "Low",
-    "1": "High",
+    "0": "Low",
+    "1": "Medium",
     "2": "High",
-    "3": "Medium",
-    "4": "Low",
-    "5": "Low",
-    "High": "High",
-    "Medium": "Medium",
     "Low": "Low",
-    "high": "High",
-    "medium": "Medium",
+    "Medium": "Medium",
+    "High": "High",
     "low": "Low",
+    "medium": "Medium",
+    "high": "High",
 }
 
 

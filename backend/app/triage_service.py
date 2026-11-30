@@ -9,7 +9,13 @@ import pandas as pd
 
 from app.guidance import UrgencyLevel, get_approved_guidance
 from app.model_export import DEFAULT_LABEL_MAPPING
-from app.schemas import TriageRequest
+from app.model_schema import (
+    DEFAULT_COLUMN_MAPPING,
+    MODEL_FIELDS,
+    field_label,
+    get_verified_labels,
+)
+from app.schemas import PublicFieldConfig, TriageRequest
 
 logger = logging.getLogger(__name__)
 
@@ -19,7 +25,7 @@ class ModelNotReadyError(RuntimeError):
 
 
 class TriageValidationError(ValueError):
-    """Raised when input values violate the loaded model's expected schema or categories."""
+    """Raised when input values are invalid or missing required values for the model."""
 
 
 @dataclass(frozen=True)
@@ -56,34 +62,57 @@ class TriageService:
 
     @property
     def allowed_categories(self) -> dict[str, list[Any]]:
-        return {k: sorted(v, key=lambda item: str(item)) for k, v in self._categorical_values.items()}
+        return {
+            k: sorted(v, key=lambda item: str(item))
+            for k, v in self._categorical_values.items()
+        }
+
+    def get_public_field_configs(self) -> list[PublicFieldConfig]:
+        """Return backend-owned public field definitions for the frontend."""
+        configs: list[PublicFieldConfig] = []
+        allowed_map = self.allowed_categories
+        for spec in MODEL_FIELDS:
+            allowed_raw = allowed_map.get(spec.api_name)
+            allowed_values = [str(v) for v in allowed_raw] if allowed_raw else None
+            verified = get_verified_labels(spec.api_name)
+            labels_verified = True
+            if spec.value_type == "category" and allowed_values:
+                labels_verified = all(code in verified for code in allowed_values)
+            configs.append(
+                PublicFieldConfig(
+                    name=spec.api_name,
+                    label=spec.label,
+                    description=spec.description,
+                    value_type=spec.value_type,
+                    required=spec.required,
+                    ask_in_chat=spec.ask_in_chat,
+                    allowed_values=allowed_values,
+                    verified_labels=verified,
+                    labels_verified=labels_verified,
+                )
+            )
+        return configs
 
     def load_model(self) -> None:
         self._pipeline = None
         self._load_error = None
 
         if not self._model_path.exists():
-            self._load_error = (
-                "Triage model artifact not found. Export the fitted pipeline from "
-                "Triage_classifier.ipynb and configure MODEL_PATH."
-            )
+            self._load_error = "Triage model is not available right now."
             logger.warning("Classifier artifact not found at configured MODEL_PATH.")
             return
 
         try:
             loaded = joblib.load(self._model_path)
         except Exception:
-            self._load_error = (
-                "Failed to load triage model artifact. Verify the exported file and "
-                "scikit-learn version compatibility."
-            )
+            self._load_error = "Triage model could not be loaded."
             logger.exception("Failed to deserialize classifier artifact.")
             return
 
         if isinstance(loaded, dict) and "pipeline" in loaded:
             pipeline = loaded["pipeline"]
             feature_columns = loaded.get("feature_columns")
-            column_mapping = loaded.get("column_mapping") or {}
+            column_mapping = {**DEFAULT_COLUMN_MAPPING, **(loaded.get("column_mapping") or {})}
             categorical_values = loaded.get("categorical_values") or {}
             numeric_bounds = loaded.get("numeric_bounds") or {}
             label_mapping = loaded.get("label_mapping") or DEFAULT_LABEL_MAPPING
@@ -91,14 +120,14 @@ class TriageService:
         else:
             pipeline = loaded
             feature_columns = None
-            column_mapping = {}
+            column_mapping = dict(DEFAULT_COLUMN_MAPPING)
             categorical_values = {}
             numeric_bounds = {}
             label_mapping = DEFAULT_LABEL_MAPPING
             is_calibrated = False
 
         if not hasattr(pipeline, "predict"):
-            self._load_error = "Loaded artifact does not provide a scikit-learn predict() method."
+            self._load_error = "Triage model could not be loaded."
             logger.error("Loaded artifact missing predict() method.")
             return
 
@@ -134,10 +163,7 @@ class TriageService:
                 encoder = self._find_category_encoder(transformer)
                 if encoder is None or not hasattr(encoder, "categories_"):
                     continue
-                if isinstance(columns, (str, int)):
-                    col_list = [columns]
-                else:
-                    col_list = list(columns)
+                col_list = [columns] if isinstance(columns, (str, int)) else list(columns)
                 for col_name, cats in zip(col_list, encoder.categories_):
                     api_field = reverse_mapping.get(str(col_name), str(col_name))
                     if api_field not in self._categorical_values:
@@ -159,43 +185,51 @@ class TriageService:
 
     def _validate_against_model_schema(self, payload: dict[str, Any]) -> None:
         for field_name, allowed in self._categorical_values.items():
-            if field_name not in payload:
-                continue
-            value = payload[field_name]
-            if value not in allowed:
-                allowed_display = ", ".join(str(v) for v in sorted(allowed, key=str))
+            value = payload.get(field_name)
+            if value is None:
+                # The pipeline's encoders cannot accept missing categories, so ask for it.
                 raise TriageValidationError(
-                    f"Unsupported value for {field_name}. Allowed values: {allowed_display}."
+                    f"Please enter your {field_label(field_name)}."
+                )
+            if value not in allowed and str(value) in allowed:
+                # Model categories are stored as strings (e.g. "1"); accept int codes too.
+                payload[field_name] = str(value)
+                value = str(value)
+            if value not in allowed:
+                options = ", ".join(str(v) for v in sorted(allowed, key=str))
+                raise TriageValidationError(
+                    f"Please choose one of the listed options for {field_label(field_name)}: {options}."
                 )
 
         for field_name, bounds in self._numeric_bounds.items():
-            if field_name not in payload:
+            value = payload.get(field_name)
+            if value is None:
                 continue
-            value = float(payload[field_name])
+            num = float(value)
             min_val, max_val = bounds
-            if min_val is not None and value < min_val:
-                raise TriageValidationError(
-                    f"{field_name} must be at least {min_val}."
-                )
-            if max_val is not None and value > max_val:
-                raise TriageValidationError(
-                    f"{field_name} must be at most {max_val}."
-                )
+            label = field_label(field_name).capitalize()
+            if min_val is not None and max_val is not None:
+                if num < min_val or num > max_val:
+                    raise TriageValidationError(
+                        f"{label} must be between {min_val} and {max_val}."
+                    )
+            elif min_val is not None and num < min_val:
+                raise TriageValidationError(f"{label} must be at least {min_val}.")
+            elif max_val is not None and num > max_val:
+                raise TriageValidationError(f"{label} must be at most {max_val}.")
 
     def _build_dataframe(self, payload: dict[str, Any]) -> pd.DataFrame:
         mapped_row: dict[str, Any] = {}
         for api_field, value in payload.items():
             col_name = self._column_mapping.get(api_field, api_field)
-            mapped_row[col_name] = value
+            # Pass missing values as np.nan so a fitted pipeline imputer handles them.
+            mapped_row[col_name] = np.nan if value is None else value
 
         if self._feature_columns:
             missing = [col for col in self._feature_columns if col not in mapped_row]
             if missing:
-                raise TriageValidationError(
-                    "Model feature columns do not match API input fields. "
-                    f"Missing mapped columns: {', '.join(missing)}. "
-                    "Provide column_mapping when exporting the pipeline."
-                )
+                logger.error("Model feature columns do not match API fields: %s", missing)
+                raise ModelNotReadyError("Triage model is not configured correctly.")
             ordered_row = {col: mapped_row[col] for col in self._feature_columns}
             return pd.DataFrame([ordered_row], columns=self._feature_columns)
 
@@ -210,10 +244,8 @@ class TriageService:
             mapped = self._label_mapping.get(raw_label.strip())
 
         if mapped not in {"Low", "Medium", "High"}:
-            raise ModelNotReadyError(
-                "Classifier returned an unsupported urgency label. "
-                "Verify label_mapping in the exported model bundle."
-            )
+            logger.error("Classifier returned an unsupported urgency label.")
+            raise ModelNotReadyError("Triage model is not configured correctly.")
         return mapped  # type: ignore[return-value]
 
     def predict(self, request: TriageRequest) -> PredictionResult:
@@ -229,8 +261,7 @@ class TriageService:
         except Exception as exc:
             logger.exception("Classifier inference failed.")
             raise TriageValidationError(
-                "Unable to evaluate the submitted values with the loaded classifier. "
-                "Check that input types and categories match the exported notebook pipeline."
+                "I couldn't read those values. Please try again."
             ) from exc
 
         urgency = self._map_prediction_label(raw_predictions[0])

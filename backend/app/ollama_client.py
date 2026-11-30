@@ -68,7 +68,16 @@ class OllamaFormatter:
             return fallback, False
 
         cleaned = " ".join(content.strip().split())
-        if not cleaned or urgency.lower() not in cleaned.lower():
+        if not cleaned or len(cleaned) > 400:
+            return fallback, False
+
+        lowered = cleaned.lower()
+        if urgency.lower() not in lowered:
+            return fallback, False
+
+        # Reject if the LLM introduced a different urgency level.
+        other_levels = {"low", "medium", "high"} - {urgency.lower()}
+        if any(f"{lvl} urgency" in lowered for lvl in other_levels):
             return fallback, False
 
         return cleaned, True

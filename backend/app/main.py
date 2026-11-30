@@ -7,11 +7,13 @@ from fastapi.responses import JSONResponse
 
 from app.chat_service import ChatService
 from app.config import settings
+from app.guidance import NEUTRAL_GUIDANCE
 from app.ollama_client import OllamaFormatter
 from app.schemas import (
     ChatRequest,
     ChatResponse,
     HealthResponse,
+    PublicConfigResponse,
     TriageRequest,
     TriageResponse,
 )
@@ -51,22 +53,27 @@ chat_service = ChatService(
 async def handle_request_validation_error(
     _request: Request, exc: RequestValidationError
 ) -> JSONResponse:
-    """Return brief, user-friendly validation errors without echoing sensitive input values."""
+    """Return short, direct validation errors without technical details or input values."""
     messages: list[str] = []
     for err in exc.errors():
         loc_parts = [str(part) for part in err.get("loc", ()) if part != "body"]
-        field_name = ".".join(loc_parts) if loc_parts else "request"
+        field_name = loc_parts[-1] if loc_parts else ""
         err_type = err.get("type", "")
         if err_type == "missing":
-            messages.append(f"Missing required field: {field_name}.")
+            if field_name == "complaint_text":
+                messages.append("Please describe your main symptom.")
+            elif field_name == "age":
+                messages.append("What is your age?")
+            else:
+                label = field_name.replace("_", " ") if field_name else "value"
+                messages.append(f"Please enter your {label}.")
         elif err_type == "extra_forbidden":
-            messages.append(f"Unsupported field: {field_name}.")
+            messages.append("I couldn't read some of those fields. Please try again.")
         else:
-            raw_msg = err.get("msg", "Invalid value.")
-            cleaned_msg = raw_msg.removeprefix("Value error, ")
-            messages.append(f"{field_name}: {cleaned_msg}")
+            raw_msg = err.get("msg", "I couldn't read that value. Please try again.")
+            messages.append(raw_msg.removeprefix("Value error, "))
 
-    summary = " ".join(messages[:3]) if messages else "Invalid request payload."
+    summary = " ".join(dict.fromkeys(messages[:2])) if messages else "I couldn't read that value. Please try again."
     return JSONResponse(
         status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
         content={"error": summary},
@@ -102,6 +109,18 @@ async def health() -> HealthResponse:
         classifier_ready=classifier_ready,
         classifier_message=triage_service.status_message,
         ollama_enabled=settings.ollama_enabled,
+    )
+
+
+@app.get("/api/config", response_model=PublicConfigResponse)
+async def public_config() -> PublicConfigResponse:
+    return PublicConfigResponse(
+        classifier_ready=triage_service.is_ready,
+        classifier_message=triage_service.status_message,
+        disclaimer=NEUTRAL_GUIDANCE,
+        urgency_levels=["Low", "Medium", "High"],
+        fields=triage_service.get_public_field_configs(),
+        commands=["/clear", "/help"],
     )
 
 
