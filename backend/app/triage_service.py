@@ -13,9 +13,9 @@ from app.model_schema import (
     DEFAULT_COLUMN_MAPPING,
     MODEL_FIELDS,
     field_label,
-    get_verified_labels,
+    get_verified_choices,
 )
-from app.schemas import PublicFieldConfig, TriageRequest
+from app.schemas import PublicChoice, PublicFieldConfig, TriageRequest
 
 logger = logging.getLogger(__name__)
 
@@ -73,22 +73,28 @@ class TriageService:
         allowed_map = self.allowed_categories
         for spec in MODEL_FIELDS:
             allowed_raw = allowed_map.get(spec.api_name)
-            allowed_values = [str(v) for v in allowed_raw] if allowed_raw else None
-            verified = get_verified_labels(spec.api_name)
-            labels_verified = True
-            if spec.value_type == "category" and allowed_values:
-                labels_verified = all(code in verified for code in allowed_values)
+            verified_pairs = (
+                get_verified_choices(spec.api_name, allowed_raw)
+                if spec.value_type == "category"
+                else []
+            )
+            choices = [PublicChoice(value=code, label=lbl) for code, lbl in verified_pairs]
+            choices_available = True if spec.value_type != "category" else bool(choices)
             configs.append(
                 PublicFieldConfig(
                     name=spec.api_name,
+                    section=spec.section,
                     label=spec.label,
                     description=spec.description,
+                    question=spec.question,
+                    unit=spec.unit,
+                    helper_text=spec.helper_text,
+                    allow_unknown=spec.allow_unknown,
                     value_type=spec.value_type,
                     required=spec.required,
                     ask_in_chat=spec.ask_in_chat,
-                    allowed_values=allowed_values,
-                    verified_labels=verified,
-                    labels_verified=labels_verified,
+                    choices=choices,
+                    choices_available=choices_available,
                 )
             )
         return configs
@@ -196,9 +202,14 @@ class TriageService:
                 payload[field_name] = str(value)
                 value = str(value)
             if value not in allowed:
-                options = ", ".join(str(v) for v in sorted(allowed, key=str))
+                verified_pairs = get_verified_choices(field_name, sorted(allowed, key=str))
+                if verified_pairs:
+                    options = ", ".join(lbl for _, lbl in verified_pairs)
+                    raise TriageValidationError(
+                        f"Please choose one of the listed options for {field_label(field_name)}: {options}."
+                    )
                 raise TriageValidationError(
-                    f"Please choose one of the listed options for {field_label(field_name)}: {options}."
+                    f"Please choose one of the listed options for {field_label(field_name)}."
                 )
 
         for field_name, bounds in self._numeric_bounds.items():

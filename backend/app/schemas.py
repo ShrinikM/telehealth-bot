@@ -4,7 +4,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.guidance import UrgencyLevel
-from app.model_schema import ValueType, field_label
+from app.model_schema import FieldSection, ValueType, field_label
 
 MAX_COMPLAINT_LENGTH = 1000
 MAX_CHAT_MESSAGE_LENGTH = 1000
@@ -75,14 +75,14 @@ class TriageRequest(BaseModel):
     respiratory_rate: float | None = None
     temperature: float | None = None
     oxygen_saturation: float | None = None
-    pain_score: float
+    pain_score: float | None = None
     mental_status: str | int
     patients_per_hour: float | None = None
     group: str | int
     pain: str | int
     complaint_text: str = Field(..., min_length=1, max_length=MAX_COMPLAINT_LENGTH)
 
-    @field_validator("age", "pain_score", mode="before")
+    @field_validator("age", mode="before")
     @classmethod
     def validate_required_numbers(cls, value: Any, info: Any) -> float:
         return _parse_required_number(value, info.field_name)
@@ -94,6 +94,7 @@ class TriageRequest(BaseModel):
         "respiratory_rate",
         "temperature",
         "oxygen_saturation",
+        "pain_score",
         "patients_per_hour",
         mode="before",
     )
@@ -136,16 +137,25 @@ class HealthResponse(BaseModel):
     ollama_enabled: bool
 
 
+class PublicChoice(BaseModel):
+    value: str
+    label: str
+
+
 class PublicFieldConfig(BaseModel):
     name: str
+    section: FieldSection
     label: str
     description: str
+    question: str
+    unit: str | None = None
+    helper_text: str | None = None
+    allow_unknown: bool = False
     value_type: ValueType
     required: bool
     ask_in_chat: bool
-    allowed_values: list[str] | None = None
-    verified_labels: dict[str, str] = Field(default_factory=dict)
-    labels_verified: bool = True
+    choices: list[PublicChoice] = Field(default_factory=list)
+    choices_available: bool = True
 
 
 class PublicConfigResponse(BaseModel):
@@ -175,4 +185,5 @@ class ChatResponse(BaseModel):
     session_id: str
     reply: str
     cleared: bool = False
+    choices: list[PublicChoice] = Field(default_factory=list)
     triage: TriageResponse | None = None

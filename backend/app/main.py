@@ -7,7 +7,6 @@ from fastapi.responses import JSONResponse
 
 from app.chat_service import ChatService
 from app.config import settings
-from app.guidance import NEUTRAL_GUIDANCE
 from app.ollama_client import OllamaFormatter
 from app.schemas import (
     ChatRequest,
@@ -117,7 +116,7 @@ async def public_config() -> PublicConfigResponse:
     return PublicConfigResponse(
         classifier_ready=triage_service.is_ready,
         classifier_message=triage_service.status_message,
-        disclaimer=NEUTRAL_GUIDANCE,
+        disclaimer="Not for clinical decisions.",
         urgency_levels=["Low", "Medium", "High"],
         fields=triage_service.get_public_field_configs(),
         commands=["/clear", "/help"],
@@ -143,12 +142,13 @@ async def triage(payload: TriageRequest) -> TriageResponse:
 
 @app.post("/api/chat", response_model=ChatResponse)
 async def chat(payload: ChatRequest) -> ChatResponse:
-    reply, cleared, triage_result = await chat_service.handle_message(
+    reply, cleared, choices, triage_result = await chat_service.handle_message(
         payload.session_id, payload.message
     )
     return ChatResponse(
         session_id=payload.session_id,
         reply=reply,
         cleared=cleared,
+        choices=choices,
         triage=triage_result,
     )

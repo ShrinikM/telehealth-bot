@@ -26,4 +26,4 @@ def get_approved_guidance(urgency: UrgencyLevel) -> str:
 
 
 def build_template_explanation(urgency: UrgencyLevel) -> str:
-    return f"Estimated urgency: {urgency}. {get_approved_guidance(urgency)}"
+    return "Based on the details entered."

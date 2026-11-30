@@ -1,5 +1,6 @@
 from dataclasses import dataclass, field
 import json
+import logging
 import re
 import time
 from typing import Any
@@ -11,13 +12,17 @@ from app.model_schema import (
     FIELDS_BY_NAME,
     OPTIONAL_FIELD_NAMES,
     field_label,
-    format_category_options,
+    format_verified_choices,
+    get_verified_choices,
     get_verified_labels,
+    match_verified_choice,
     resolve_field_alias,
 )
 from app.ollama_client import OllamaFormatter
-from app.schemas import TriageRequest, TriageResponse
+from app.schemas import PublicChoice, TriageRequest, TriageResponse
 from app.triage_service import ModelNotReadyError, TriageService, TriageValidationError
+
+logger = logging.getLogger(__name__)
 
 SKIP_WORDS = {"skip", "unknown", "idk", "don't know", "dont know", "none", "n/a", "na", "-"}
 CONFIRM_WORDS = {"confirm", "yes", "y", "run", "estimate", "ok"}
@@ -37,6 +42,8 @@ DIRECT_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("oxygen_saturation", re.compile(r"\b(?:oxygen(?:\s*saturation)?|spo2|o2|saturation)\s*(?:is|of)?\s*(\d+(?:\.\d+)?)\b", re.IGNORECASE)),
 ]
 BP_PATTERN = re.compile(r"\b(?:bp|blood\s*pressure)\s*(?:is|of)?\s*(\d+(?:\.\d+)?)\s*/\s*(\d+(?:\.\d+)?)\b", re.IGNORECASE)
+
+CHOICES_UNAVAILABLE_MSG = "Answer choices couldn't load. Please try again."
 
 
 @dataclass
@@ -93,19 +100,37 @@ class ChatService:
                 return field_name
         return None
 
-    def _prompt_for_field(self, field_name: str) -> str:
-        spec = FIELDS_BY_NAME[field_name]
+    def _verified_choices_for(self, field_name: str) -> list[tuple[str, str]]:
         allowed = self._triage_service.allowed_categories.get(field_name)
-        if allowed:
-            return f"{spec.prompt}\n{format_category_options(field_name, allowed)}"
-        return spec.prompt
+        return get_verified_choices(field_name, allowed)
+
+    def _prompt_for_field(self, field_name: str) -> tuple[str, list[PublicChoice]]:
+        spec = FIELDS_BY_NAME[field_name]
+        if spec.value_type != "category":
+            return spec.question, []
+
+        verified_pairs = self._verified_choices_for(field_name)
+        if not verified_pairs:
+            logger.warning(
+                "Missing verified category labels for field '%s'; withholding raw codes.",
+                field_name,
+            )
+            return f"{spec.question}\n{CHOICES_UNAVAILABLE_MSG}", []
+
+        public_choices = [PublicChoice(value=code, label=lbl) for code, lbl in verified_pairs]
+        return f"{spec.question}\nSelect an option below:", public_choices
 
     def _format_value_for_display(self, field_name: str, value: Any) -> str:
         if value is None:
             return "Not provided"
+        spec = FIELDS_BY_NAME[field_name]
         verified = get_verified_labels(field_name)
         label = verified.get(str(value))
-        return f"{value} ({label})" if label else str(value)
+        if label:
+            return label
+        if spec.unit and spec.value_type == "number":
+            return f"{value} {spec.unit}"
+        return str(value)
 
     def _format_confirmation(self, session: ChatSession) -> str:
         lines = ["Please review your details before I run the estimate:"]
@@ -126,12 +151,12 @@ class ChatService:
         if raw is None:
             if is_optional:
                 return None
-            raise ValueError(spec.prompt)
+            raise ValueError(spec.question)
 
         if isinstance(raw, str) and raw.strip().lower() in SKIP_WORDS:
             if is_optional:
                 return None
-            raise ValueError(spec.prompt)
+            raise ValueError(spec.question)
 
         if spec.value_type == "number":
             if isinstance(raw, (int, float)) and not isinstance(raw, bool):
@@ -144,30 +169,27 @@ class ChatService:
             raise ValueError(f"Enter a number for {label}.")
 
         if spec.value_type == "category":
-            allowed = self._triage_service.allowed_categories.get(field_name)
-            if isinstance(raw, int) and not isinstance(raw, bool):
-                if allowed and raw not in allowed and str(raw) in allowed:
-                    return str(raw)
-                return raw
-            if isinstance(raw, str):
-                cleaned = raw.strip()
-                if not cleaned:
-                    raise ValueError(spec.prompt)
-                if allowed:
-                    if cleaned in allowed:
-                        return cleaned
-                    if re.fullmatch(r"-?\d+", cleaned) and int(cleaned) in allowed:
-                        return int(cleaned)
-                    raise TriageValidationError(
-                        f"Please choose one of the listed options.\n{format_category_options(field_name, allowed)}"
-                    )
-                if re.fullmatch(r"-?\d+", cleaned):
-                    return int(cleaned)
-                return cleaned
-            raise ValueError("I couldn't read that value. Please try again.")
+            verified_pairs = self._verified_choices_for(field_name)
+            if not verified_pairs:
+                logger.warning(
+                    "Cannot accept chat answer for '%s' without verified category labels.",
+                    field_name,
+                )
+                raise TriageValidationError(CHOICES_UNAVAILABLE_MSG)
+
+            if isinstance(raw, bool):
+                raise TriageValidationError(
+                    f"Please choose one of the listed options.\n{format_verified_choices(verified_pairs)}"
+                )
+            matched_code = match_verified_choice(str(raw), verified_pairs)
+            if matched_code is None:
+                raise TriageValidationError(
+                    f"Please choose one of the listed options.\n{format_verified_choices(verified_pairs)}"
+                )
+            return matched_code
 
         if not isinstance(raw, str) or not raw.strip():
-            raise ValueError(spec.prompt)
+            raise ValueError(spec.question)
         return raw.strip()
 
     def _parse_change_command(self, message: str) -> tuple[str, str] | None:
@@ -180,7 +202,6 @@ class ChatService:
                 "To edit an answer, type 'change <field> <value>', for example: change age 45."
             )
 
-        # Match the longest known field alias at the start of `rest`.
         tokens = rest.split()
         for split_idx in range(min(3, len(tokens)), 0, -1):
             candidate_name = " ".join(tokens[:split_idx]).rstrip(":=")
@@ -256,14 +277,14 @@ class ChatService:
                     remaining_text = remaining_text.replace(match.group(0), " ")
 
         cleaned_remaining = re.sub(r"[\s,;.]+", " ", remaining_text).strip()
-        # Keep the original message as complaint_text only when it contains non-numeric words
-        # beyond the extracted numbers.
         if cleaned_remaining and re.search(r"[a-zA-Z]{2,}", cleaned_remaining):
             extracted["complaint_text"] = message.strip()
 
         return extracted
 
-    async def _run_triage(self, session: ChatSession) -> tuple[str, bool, TriageResponse | None]:
+    async def _run_triage(
+        self, session: ChatSession
+    ) -> tuple[str, bool, list[PublicChoice], TriageResponse | None]:
         try:
             triage_request = TriageRequest(**session.collected)
             prediction = self._triage_service.predict(triage_request)
@@ -275,14 +296,15 @@ class ChatService:
             session.awaiting_confirmation = False
             if field_loc in session.collected:
                 session.collected.pop(field_loc, None)
-            return (msg, False, None)
+            return (msg, False, [], None)
         except TriageValidationError as exc:
             session.awaiting_confirmation = False
-            return (str(exc), False, None)
+            return (str(exc), False, [], None)
         except ModelNotReadyError:
             return (
                 "The triage classifier is currently unavailable, so I cannot provide an estimate right now.",
                 False,
+                [],
                 None,
             )
 
@@ -306,12 +328,12 @@ class ChatService:
 
         session.collected.clear()
         session.awaiting_confirmation = False
-        return (reply, False, triage_response)
+        return (reply, False, [], triage_response)
 
     async def handle_message(
         self, session_id: str, message: str
-    ) -> tuple[str, bool, TriageResponse | None]:
-        """Return (reply_text, cleared, optional_triage_response)."""
+    ) -> tuple[str, bool, list[PublicChoice], TriageResponse | None]:
+        """Return (reply_text, cleared, current_choices, optional_triage_response)."""
         normalized = message.strip().lower()
 
         if normalized == "/clear":
@@ -319,6 +341,7 @@ class ChatService:
             return (
                 "Conversation cleared. Please describe your main symptom to start a new estimate.",
                 True,
+                [],
                 None,
             )
 
@@ -328,6 +351,7 @@ class ChatService:
                 "You can type 'skip' for vital signs you do not know, type 'change <field> <value>' "
                 "to correct an earlier answer, or type '/clear' to start over.",
                 False,
+                [],
                 None,
             )
 
@@ -335,12 +359,12 @@ class ChatService:
             return (
                 "The triage classifier is currently unavailable, so I cannot provide an estimate right now.",
                 False,
+                [],
                 None,
             )
 
         session = self._get_session(session_id)
 
-        # Allow editing an earlier answer at any point without losing the conversation.
         try:
             change_cmd = self._parse_change_command(message)
             if change_cmd is not None:
@@ -351,14 +375,15 @@ class ChatService:
                     return (
                         f"Updated {FIELDS_BY_NAME[field_name].label}.\n\n{self._format_confirmation(session)}",
                         False,
+                        [],
                         None,
                     )
-                next_q = self._prompt_for_field(self._next_missing_field(session))  # type: ignore[arg-type]
-                return (f"Updated {FIELDS_BY_NAME[field_name].label}.\n{next_q}", False, None)
+                next_field = self._next_missing_field(session)
+                next_q, choices = self._prompt_for_field(next_field)  # type: ignore[arg-type]
+                return (f"Updated {FIELDS_BY_NAME[field_name].label}.\n{next_q}", False, choices, None)
         except (ValueError, TriageValidationError) as exc:
-            return (str(exc), False, None)
+            return (str(exc), False, [], None)
 
-        # Handle confirmation step before running the estimate.
         if session.awaiting_confirmation:
             if normalized in CONFIRM_WORDS:
                 return await self._run_triage(session)
@@ -367,60 +392,66 @@ class ChatService:
                 if structured is not None:
                     for key, raw_val in structured.items():
                         session.collected[key] = self._coerce_value(key, raw_val)
-                    return (self._format_confirmation(session), False, None)
+                    return (self._format_confirmation(session), False, [], None)
             except (ValueError, TriageValidationError) as exc:
-                return (str(exc), False, None)
+                return (str(exc), False, [], None)
 
             return (
                 "Reply 'confirm' to run the estimate, 'change <field> <value>' to edit an answer, or '/clear' to start over.",
                 False,
+                [],
                 None,
             )
 
-        # If this is the start of a conversation and the message is only a greeting/question,
-        # explain what information is needed in plain language.
         if not session.collected and normalized.rstrip("!?., ") in GREETING_WORDS:
             return (
                 "To estimate triage urgency, I need your main symptom, age, basic visit details, "
                 "and any vital signs you know (vitals are optional).\nPlease describe your main symptom.",
                 False,
+                [],
                 None,
             )
 
         acknowledged: list[str] = []
+        current_field = self._next_missing_field(session)
         try:
             structured = self._parse_structured_input(message)
             if structured is not None:
                 for key, raw_val in structured.items():
                     session.collected[key] = self._coerce_value(key, raw_val)
             elif not session.collected:
-                # Direct free-text input at the start: extract only clearly stated values.
                 extracted = self._extract_direct_fields(message)
                 if not extracted:
                     return (
                         "I couldn't map that message to the required inputs. To estimate urgency, "
                         "please describe your main symptom (you can also include your age or vitals).",
                         False,
+                        [],
                         None,
                     )
                 for key, raw_val in extracted.items():
                     session.collected[key] = self._coerce_value(key, raw_val)
                     if key != "complaint_text":
-                        acknowledged.append(f"{FIELDS_BY_NAME[key].label}: {session.collected[key]}")
-            else:
-                next_field = self._next_missing_field(session)
-                if next_field is not None:
-                    session.collected[next_field] = self._coerce_value(next_field, message)
+                        acknowledged.append(
+                            f"{FIELDS_BY_NAME[key].label}: {self._format_value_for_display(key, session.collected[key])}"
+                        )
+            elif current_field is not None:
+                session.collected[current_field] = self._coerce_value(current_field, message)
         except (ValueError, TriageValidationError) as exc:
-            return (str(exc), False, None)
+            retry_choices = (
+                [PublicChoice(value=c, label=l) for c, l in self._verified_choices_for(current_field)]
+                if current_field and FIELDS_BY_NAME[current_field].value_type == "category"
+                else []
+            )
+            return (str(exc), False, retry_choices, None)
 
         remaining = self._next_missing_field(session)
         if remaining is not None:
-            next_prompt = self._prompt_for_field(remaining)
+            next_prompt, choices = self._prompt_for_field(remaining)
             if acknowledged:
                 noted = ", ".join(acknowledged)
-                return (f"Noted ({noted}).\n{next_prompt}", False, None)
-            return (next_prompt, False, None)
+                return (f"Noted ({noted}).\n{next_prompt}", False, choices, None)
+            return (next_prompt, False, choices, None)
 
         session.awaiting_confirmation = True
-        return (self._format_confirmation(session), False, None)
+        return (self._format_confirmation(session), False, [], None)

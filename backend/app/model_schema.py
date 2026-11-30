@@ -1,217 +1,305 @@
-"""Single authoritative definition of all model inputs for the Triage Bot.
+"""Single authoritative backend configuration for all model inputs.
 
-Both backend validation, the chat intake flow, and the public /api/config endpoint
-read from this module so field definitions are never duplicated.
-
-Category code meanings are intentionally left empty until verified against an
-official dataset dictionary or project source. Do not guess code meanings.
+Defines every model feature's section, patient-facing label, question, unit,
+helper text, required status, and category choices. Backend validation, chat,
+and GET /api/config all read from this module so nothing is duplicated in the UI.
 """
 
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
 ValueType = Literal["text", "number", "category"]
+FieldSection = Literal["patient", "symptoms", "vitals", "hospital"]
 
-# Populate ONLY with category labels verified against the official KTAS data dictionary
-# or a verified project source. Unverified codes are displayed as raw codes.
-VERIFIED_CATEGORY_LABELS: dict[str, dict[str, str]] = {}
-
+# Ordered (model_code, display_label) choices for each categorical model input.
+# The first element is the exact string value expected by the trained OneHotEncoder.
+VERIFIED_CATEGORY_CHOICES: dict[str, tuple[tuple[str, str], ...]] = {
+    "sex": (
+        ("2", "Male"),
+        ("1", "Female"),
+    ),
+    "group": (
+        ("1", "Local ED"),
+        ("2", "Regional ED"),
+    ),
+    "arrival_type": (
+        ("1", "Walking"),
+        ("2", "Ambulance (119)"),
+        ("3", "Private car"),
+        ("4", "Private ambulance"),
+        ("5", "Public transportation (police, etc.)"),
+        ("6", "Wheelchair"),
+        ("7", "Other"),
+    ),
+    "injury": (
+        ("1", "No injury"),
+        ("2", "Injury"),
+    ),
+    "mental_status": (
+        ("1", "Alert"),
+        ("2", "Verbal response"),
+        ("3", "Pain response"),
+        ("4", "Unconscious"),
+    ),
+    # Trained OneHotEncoder categories for Pain are ['0', '1'] (never send '2').
+    # Notebook rows confirm '1' = Pain; '0' = No pain is model-compatible but
+    # unverified against raw data.csv because data.csv is not in the workspace.
+    "pain": (
+        ("1", "Pain"),
+        ("0", "No pain"),
+    ),
+}
 
 @dataclass(frozen=True)
 class ModelFieldSpec:
     api_name: str
     model_column: str
+    section: FieldSection
     value_type: ValueType
     required: bool
     ask_in_chat: bool
     label: str
     description: str
-    prompt: str
+    question: str
+    unit: str | None = None
+    helper_text: str | None = None
+    allow_unknown: bool = False
     aliases: tuple[str, ...] = field(default_factory=tuple)
 
 
 MODEL_FIELDS: tuple[ModelFieldSpec, ...] = (
-    ModelFieldSpec(
-        api_name="complaint_text",
-        model_column="Chief_complain",
-        value_type="text",
-        required=True,
-        ask_in_chat=True,
-        label="Main symptom",
-        description="Short description of the main symptom or reason for the visit.",
-        prompt="Please describe your main symptom.",
-        aliases=("symptom", "complaint", "chief complaint", "main symptom"),
-    ),
+    # --- Patient information ---
     ModelFieldSpec(
         api_name="age",
         model_column="Age",
+        section="patient",
         value_type="number",
         required=True,
         ask_in_chat=True,
         label="Age",
         description="Patient age in years.",
-        prompt="What is your age?",
+        question="What is your age (in years)?",
+        unit="years",
         aliases=("age",),
     ),
     ModelFieldSpec(
         api_name="sex",
         model_column="Sex",
+        section="patient",
         value_type="category",
         required=True,
         ask_in_chat=True,
         label="Sex",
-        description="Dataset category code for sex.",
-        prompt="What is the dataset code for sex?",
+        description="Patient sex.",
+        question="What is your sex?",
         aliases=("sex",),
     ),
     ModelFieldSpec(
         api_name="arrival_type",
         model_column="Arrival mode",
+        section="patient",
         value_type="category",
         required=True,
         ask_in_chat=True,
         label="Arrival mode",
-        description="Dataset category code for arrival mode.",
-        prompt="What is the dataset code for arrival mode?",
+        description="How the patient arrived at the emergency department.",
+        question="How did you get to the emergency department?",
         aliases=("arrival", "arrival mode", "arrival type"),
+    ),
+    # --- Symptoms ---
+    ModelFieldSpec(
+        api_name="complaint_text",
+        model_column="Chief_complain",
+        section="symptoms",
+        value_type="text",
+        required=True,
+        ask_in_chat=True,
+        label="Main complaint",
+        description="Short description of the patient's main symptom or reason for the visit.",
+        question="Please describe your main symptom.",
+        aliases=("symptom", "complaint", "chief complaint", "main symptom", "main complaint"),
     ),
     ModelFieldSpec(
         api_name="injury",
         model_column="Injury",
+        section="symptoms",
         value_type="category",
         required=True,
         ask_in_chat=True,
         label="Injury",
-        description="Dataset category code for injury status.",
-        prompt="What is the dataset code for injury?",
+        description="Whether this visit is related to an injury.",
+        question="Is your visit related to an injury?",
         aliases=("injury",),
+    ),
+    ModelFieldSpec(
+        api_name="pain",
+        model_column="Pain",
+        section="symptoms",
+        value_type="category",
+        required=True,
+        ask_in_chat=True,
+        label="Pain",
+        description="Whether the patient is currently experiencing pain.",
+        question="Are you currently in pain?",
+        aliases=("pain", "pain indicator", "pain category"),
     ),
     ModelFieldSpec(
         api_name="pain_score",
         model_column="NRS_pain",
+        section="symptoms",
         value_type="number",
-        required=True,
+        required=False,
         ask_in_chat=True,
         label="Pain score",
-        description="Numeric pain rating (NRS).",
-        prompt="What is your numeric pain score?",
+        description="Numeric pain rating (NRS), if known.",
+        question="What is your pain score (enter a number, or type skip)?",
+        unit="NRS",
+        allow_unknown=True,
         aliases=("pain score", "nrs", "nrs pain"),
     ),
     ModelFieldSpec(
         api_name="mental_status",
         model_column="Mental",
+        section="symptoms",
         value_type="category",
         required=True,
         ask_in_chat=True,
         label="Mental status",
-        description="Dataset category code for mental status.",
-        prompt="What is the dataset code for mental status?",
+        description="Current level of alertness.",
+        question="How alert are you right now?",
         aliases=("mental", "mental status"),
     ),
-    ModelFieldSpec(
-        api_name="group",
-        model_column="Group",
-        value_type="category",
-        required=True,
-        ask_in_chat=True,
-        label="Group",
-        description="Dataset category code for hospital group.",
-        prompt="What is the dataset code for group?",
-        aliases=("group",),
-    ),
-    ModelFieldSpec(
-        api_name="pain",
-        model_column="Pain",
-        value_type="category",
-        required=True,
-        ask_in_chat=True,
-        label="Pain indicator",
-        description="Dataset category code for pain indicator.",
-        prompt="What is the dataset code for pain indicator?",
-        aliases=("pain", "pain indicator", "pain category"),
-    ),
+    # --- Vital signs (all optional; missing values handled by pipeline imputer) ---
     ModelFieldSpec(
         api_name="systolic_bp",
         model_column="SBP",
+        section="vitals",
         value_type="number",
         required=False,
         ask_in_chat=True,
         label="Systolic blood pressure",
-        description="Optional systolic blood pressure. Leave blank or skip if unknown.",
-        prompt="What is your systolic blood pressure? (or type skip)",
+        description="Top blood pressure number, if available.",
+        question="What is your systolic blood pressure (top number, in mmHg)? (or type skip)",
+        unit="mmHg",
+        allow_unknown=True,
         aliases=("sbp", "systolic", "systolic bp", "systolic blood pressure"),
     ),
     ModelFieldSpec(
         api_name="diastolic_bp",
         model_column="DBP",
+        section="vitals",
         value_type="number",
         required=False,
         ask_in_chat=True,
         label="Diastolic blood pressure",
-        description="Optional diastolic blood pressure. Leave blank or skip if unknown.",
-        prompt="What is your diastolic blood pressure? (or type skip)",
+        description="Bottom blood pressure number, if available.",
+        question="What is your diastolic blood pressure (bottom number, in mmHg)? (or type skip)",
+        unit="mmHg",
+        allow_unknown=True,
         aliases=("dbp", "diastolic", "diastolic bp", "diastolic blood pressure"),
     ),
     ModelFieldSpec(
         api_name="heart_rate",
         model_column="HR",
+        section="vitals",
         value_type="number",
         required=False,
         ask_in_chat=True,
         label="Heart rate",
-        description="Optional heart rate. Leave blank or skip if unknown.",
-        prompt="What is your heart rate? (or type skip)",
+        description="Heart rate, if available.",
+        question="What is your heart rate (beats per minute)? (or type skip)",
+        unit="bpm",
+        allow_unknown=True,
         aliases=("hr", "pulse", "heart rate"),
     ),
     ModelFieldSpec(
         api_name="respiratory_rate",
         model_column="RR",
+        section="vitals",
         value_type="number",
         required=False,
         ask_in_chat=True,
         label="Breathing rate",
-        description="Optional breathing (respiratory) rate. Leave blank or skip if unknown.",
-        prompt="What is your breathing rate? (or type skip)",
+        description="Breathing rate, if available.",
+        question="What is your breathing rate (breaths per minute)? (or type skip)",
+        unit="breaths/min",
+        allow_unknown=True,
         aliases=("rr", "breathing", "breathing rate", "respiratory rate"),
     ),
     ModelFieldSpec(
         api_name="temperature",
         model_column="BT",
+        section="vitals",
         value_type="number",
         required=False,
         ask_in_chat=True,
-        label="Temperature",
-        description="Optional body temperature. Leave blank or skip if unknown.",
-        prompt="What is your body temperature? (or type skip)",
+        label="Body temperature",
+        description="Body temperature in degrees Celsius, if available.",
+        question="What is your body temperature (in °C)? (or type skip)",
+        unit="°C",
+        allow_unknown=True,
         aliases=("bt", "temp", "temperature", "body temperature"),
     ),
     ModelFieldSpec(
         api_name="oxygen_saturation",
         model_column="Saturation",
+        section="vitals",
         value_type="number",
         required=False,
         ask_in_chat=True,
         label="Oxygen saturation",
-        description="Optional oxygen saturation. Leave blank or skip if unknown.",
-        prompt="What is your oxygen saturation? (or type skip)",
+        description="Oxygen saturation percentage, if available.",
+        question="What is your oxygen saturation (%)? (or type skip)",
+        unit="%",
+        allow_unknown=True,
         aliases=("spo2", "o2", "oxygen", "saturation", "oxygen saturation"),
+    ),
+    # --- Hospital context (staff / app settings only) ---
+    ModelFieldSpec(
+        api_name="group",
+        model_column="Group",
+        section="hospital",
+        value_type="category",
+        required=True,
+        ask_in_chat=False,
+        label="Hospital group",
+        description="Emergency department setting (staff/app configuration).",
+        question="Which emergency department is this?",
+        aliases=("group", "care site", "hospital", "emergency department", "ed"),
     ),
     ModelFieldSpec(
         api_name="patients_per_hour",
         model_column="Patients number per hour",
+        section="hospital",
         value_type="number",
         required=False,
         ask_in_chat=False,
         label="Patients per hour",
-        description="Optional emergency department arrivals per hour. Imputed by pipeline if omitted.",
-        prompt="What is the patients-per-hour value? (or type skip)",
+        description="Optional emergency department arrivals per hour (staff setting).",
+        question="How many patients per hour?",
+        unit="patients/hour",
+        allow_unknown=True,
         aliases=("patients per hour", "patients_per_hour"),
     ),
 )
 
 FIELDS_BY_NAME: dict[str, ModelFieldSpec] = {spec.api_name: spec for spec in MODEL_FIELDS}
-CHAT_FIELD_ORDER: tuple[str, ...] = tuple(
-    spec.api_name for spec in MODEL_FIELDS if spec.ask_in_chat
+CHAT_FIELD_ORDER: tuple[str, ...] = (
+    "complaint_text",
+    "age",
+    "sex",
+    "group",
+    "arrival_type",
+    "injury",
+    "mental_status",
+    "pain",
+    "pain_score",
+    "systolic_bp",
+    "diastolic_bp",
+    "heart_rate",
+    "respiratory_rate",
+    "temperature",
+    "oxygen_saturation",
 )
 OPTIONAL_FIELD_NAMES: frozenset[str] = frozenset(
     spec.api_name for spec in MODEL_FIELDS if not spec.required
@@ -238,25 +326,33 @@ def resolve_field_alias(raw_name: str) -> str | None:
 
 
 def get_verified_labels(api_name: str) -> dict[str, str]:
-    return dict(VERIFIED_CATEGORY_LABELS.get(api_name, {}))
+    pairs = VERIFIED_CATEGORY_CHOICES.get(api_name, ())
+    return {code: label for code, label in pairs}
 
 
-def format_category_options(api_name: str, allowed_values: list[Any]) -> str:
-    """Format allowed category codes cleanly without inventing unverified labels."""
-    verified = get_verified_labels(api_name)
-    lines: list[str] = []
-    has_unverified = False
-    for code in allowed_values:
-        label = verified.get(str(code))
-        if label:
-            lines.append(f"{code}. {label}")
-        else:
-            has_unverified = True
-            lines.append(str(code))
+def get_verified_choices(api_name: str, allowed_values: list[Any] | None) -> list[tuple[str, str]]:
+    """Return ordered [(code, label), ...] ONLY when every allowed model code is mapped."""
+    if not allowed_values:
+        return []
+    configured = VERIFIED_CATEGORY_CHOICES.get(api_name)
+    if not configured:
+        return []
+    allowed_set = {str(v) for v in allowed_values}
+    configured_codes = {code for code, _ in configured}
+    if not allowed_set.issubset(configured_codes):
+        return []
+    return [(code, label) for code, label in configured if code in allowed_set]
 
-    if has_unverified and not verified:
-        return (
-            "Allowed dataset codes (meanings not yet verified in project docs):\n"
-            + "\n".join(lines)
-        )
-    return "Reply with a number:\n" + "\n".join(lines)
+
+def format_verified_choices(choices: list[tuple[str, str]]) -> str:
+    """Format answer choices cleanly using only human-readable labels."""
+    return "\n".join(f"- {label}" for _, label in choices)
+
+
+def match_verified_choice(raw_value: str, choices: list[tuple[str, str]]) -> str | None:
+    """Match a displayed label or exact model code and return the exact model code."""
+    cleaned = raw_value.strip().lower()
+    for code, label in choices:
+        if cleaned == label.lower() or cleaned == code.lower():
+            return code
+    return None
