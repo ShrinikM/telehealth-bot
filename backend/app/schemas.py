@@ -109,6 +109,14 @@ class TriageRequest(BaseModel):
     def validate_categorical(cls, value: Any, info: Any) -> str | int:
         return _parse_category(value, info.field_name)
 
+    @field_validator("pain", mode="after")
+    @classmethod
+    def validate_pain_code(cls, value: str | int) -> str:
+        code = str(value).strip()
+        if code not in ("0", "1"):
+            raise ValueError("Pain must be '0' (No pain) or '1' (Pain).")
+        return code
+
     @field_validator("complaint_text", mode="before")
     @classmethod
     def validate_complaint_text(cls, value: Any) -> str:
@@ -120,10 +128,18 @@ class TriageRequest(BaseModel):
         return cleaned
 
 
+class PredictionFactor(BaseModel):
+    field: str
+    label: str
+    value: str
+    direction: Literal["toward", "away"] = "toward"
+
+
 class TriageResponse(BaseModel):
     urgency: UrgencyLevel
     explanation: str
     guidance: str
+    factors: list[PredictionFactor] = Field(default_factory=list)
     confidence: float | None = None
     confidence_is_calibrated: bool = False
     formatted_by_ollama: bool = False

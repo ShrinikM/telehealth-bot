@@ -309,12 +309,13 @@ class ChatService:
             )
 
         explanation, formatted_by_ollama = await self._ollama.format_explanation(
-            prediction.urgency
+            prediction.urgency, prediction.factors, prediction.imputed_fields
         )
         triage_response = TriageResponse(
             urgency=prediction.urgency,
             explanation=explanation,
             guidance=prediction.guidance,
+            factors=prediction.factors,
             confidence=prediction.confidence,
             confidence_is_calibrated=prediction.confidence_is_calibrated,
             formatted_by_ollama=formatted_by_ollama,

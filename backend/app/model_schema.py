@@ -41,12 +41,10 @@ VERIFIED_CATEGORY_CHOICES: dict[str, tuple[tuple[str, str], ...]] = {
         ("3", "Pain response"),
         ("4", "Unconscious"),
     ),
-    # Trained OneHotEncoder categories for Pain are ['0', '1'] (never send '2').
-    # Notebook rows confirm '1' = Pain; '0' = No pain is model-compatible but
-    # unverified against raw data.csv because data.csv is not in the workspace.
+    # Trained OneHotEncoder categories for Pain are ['0', '1'] (reject '2').
     "pain": (
-        ("1", "Pain"),
         ("0", "No pain"),
+        ("1", "Pain"),
     ),
 }
 

@@ -32,9 +32,17 @@ type PublicConfigResponse = {
   fields: PublicFieldConfig[];
 };
 
+type PredictionFactor = {
+  field: string;
+  label: string;
+  value: string;
+  direction: 'toward' | 'away';
+};
+
 type TriageResult = {
   urgency: 'Low' | 'Medium' | 'High';
   explanation: string;
+  factors?: PredictionFactor[];
   confidence: number | null;
   confidence_is_calibrated: boolean;
 };
@@ -435,6 +443,20 @@ export default function App() {
                 <h3>Explanation</h3>
                 <p>{result.explanation}</p>
               </div>
+
+              {result.factors && result.factors.length > 0 && (
+                <div className="result-section">
+                  <h3>Key factors</h3>
+                  <ul className="factor-list">
+                    {result.factors.map((factor) => (
+                      <li key={factor.field} className="factor-item">
+                        <span className="factor-label">{factor.label}</span>
+                        <span className="factor-value">{factor.value}</span>
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
             </div>
           ) : (
             <p className="muted-text">No estimate yet.</p>

@@ -127,13 +127,14 @@ async def public_config() -> PublicConfigResponse:
 async def triage(payload: TriageRequest) -> TriageResponse:
     prediction = triage_service.predict(payload)
     explanation, formatted_by_ollama = await ollama_formatter.format_explanation(
-        prediction.urgency
+        prediction.urgency, prediction.factors, prediction.imputed_fields
     )
     logger.info("Triage request completed (urgency=%s).", prediction.urgency)
     return TriageResponse(
         urgency=prediction.urgency,
         explanation=explanation,
         guidance=prediction.guidance,
+        factors=prediction.factors,
         confidence=prediction.confidence,
         confidence_is_calibrated=prediction.confidence_is_calibrated,
         formatted_by_ollama=formatted_by_ollama,

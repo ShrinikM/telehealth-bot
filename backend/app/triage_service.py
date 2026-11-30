@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import logging
 from pathlib import Path
 from typing import Any
@@ -11,11 +11,12 @@ from app.guidance import UrgencyLevel, get_approved_guidance
 from app.model_export import DEFAULT_LABEL_MAPPING
 from app.model_schema import (
     DEFAULT_COLUMN_MAPPING,
+    FIELDS_BY_NAME,
     MODEL_FIELDS,
     field_label,
     get_verified_choices,
 )
-from app.schemas import PublicChoice, PublicFieldConfig, TriageRequest
+from app.schemas import PredictionFactor, PublicChoice, PublicFieldConfig, TriageRequest
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +35,8 @@ class PredictionResult:
     guidance: str
     confidence: float | None
     confidence_is_calibrated: bool
+    factors: list[PredictionFactor] = field(default_factory=list)
+    imputed_fields: list[str] = field(default_factory=list)
 
 
 class TriageService:
@@ -285,9 +288,158 @@ class TriageService:
             except Exception:
                 confidence = None
 
+        factors = self._explain_prediction(frame, payload, raw_predictions[0])
+        imputed_fields = self._collect_imputed_fields(payload)
+
         return PredictionResult(
             urgency=urgency,
             guidance=get_approved_guidance(urgency),
             confidence=confidence,
             confidence_is_calibrated=self._is_calibrated and confidence is not None,
+            factors=factors,
+            imputed_fields=imputed_fields,
         )
+
+    @staticmethod
+    def _collect_imputed_fields(payload: dict[str, Any]) -> list[str]:
+        """Return display labels for optional clinical fields left blank and imputed."""
+        imputed: list[str] = []
+        for spec in MODEL_FIELDS:
+            if spec.section == "hospital":
+                continue
+            if payload.get(spec.api_name) is None:
+                imputed.append(spec.label)
+        return imputed
+
+    def _explain_prediction(
+        self, frame: pd.DataFrame, payload: dict[str, Any], raw_prediction: Any
+    ) -> list[PredictionFactor]:
+        """Compute exact per-input linear contributions for the predicted class."""
+        if self._pipeline is None or not hasattr(self._pipeline, "steps"):
+            return []
+
+        steps = self._pipeline.steps
+        if len(steps) < 2:
+            return []
+
+        prep = steps[0][1]
+        clf = steps[-1][1]
+        if not hasattr(clf, "coef_") or not hasattr(clf, "classes_") or not hasattr(prep, "get_feature_names_out"):
+            return []
+
+        try:
+            transformed = prep.transform(frame)
+            if hasattr(transformed, "toarray"):
+                row_vec = np.asarray(transformed.toarray(), dtype=float).ravel()
+            else:
+                row_vec = np.asarray(transformed, dtype=float).ravel()
+
+            classes = list(clf.classes_)
+            target = raw_prediction.item() if isinstance(raw_prediction, np.generic) else raw_prediction
+            class_idx = next(
+                (i for i, c in enumerate(classes) if (c.item() if isinstance(c, np.generic) else c) == target),
+                None,
+            )
+            if class_idx is None:
+                return []
+
+            coef_vec = np.asarray(clf.coef_[class_idx], dtype=float).ravel()
+            if row_vec.shape != coef_vec.shape:
+                return []
+
+            contribs = row_vec * coef_vec
+            feature_names = prep.get_feature_names_out()
+        except Exception:
+            logger.exception("Failed to compute linear feature attributions.")
+            return []
+
+        reverse_mapping = {v: k for k, v in self._column_mapping.items()}
+        model_columns = sorted(reverse_mapping.keys(), key=len, reverse=True)
+
+        grouped: dict[str, float] = {}
+        for feat_name, contrib in zip(feature_names, contribs):
+            col = self._map_transformed_feature_to_column(str(feat_name), model_columns)
+            if col is None:
+                continue
+            api_field = reverse_mapping.get(col)
+            if api_field is None:
+                continue
+            grouped[api_field] = grouped.get(api_field, 0.0) + float(contrib)
+
+        # Only include patient/clinical inputs the user actually provided.
+        # Never describe hospital operational settings (group, patients_per_hour)
+        # as reasons for an individual patient's clinical urgency.
+        excluded_fields = {"group", "patients_per_hour"}
+        provided_contribs = [
+            (api_field, score)
+            for api_field, score in grouped.items()
+            if api_field not in excluded_fields
+            and payload.get(api_field) is not None
+            and abs(score) > 1e-6
+        ]
+        if not provided_contribs:
+            return []
+
+        positive = [(f, s) for f, s in provided_contribs if s > 0.05]
+        if positive:
+            positive.sort(key=lambda item: item[1], reverse=True)
+            selected = positive[:4]
+        else:
+            provided_contribs.sort(key=lambda item: abs(item[1]), reverse=True)
+            selected = provided_contribs[:3]
+
+        return [
+            PredictionFactor(
+                field=api_field,
+                label=FIELDS_BY_NAME[api_field].label if api_field in FIELDS_BY_NAME else api_field,
+                value=self._format_factor_value(api_field, payload[api_field]),
+                direction="toward" if score >= 0 else "away",
+            )
+            for api_field, score in selected
+        ]
+
+    @staticmethod
+    def _map_transformed_feature_to_column(
+        feat_name: str, model_columns_longest_first: list[str]
+    ) -> str | None:
+        if "__" not in feat_name:
+            return None
+        prefix, rest = feat_name.split("__", 1)
+        if prefix == "txt":
+            return "Chief_complain"
+        if prefix == "plain_num":
+            return rest if rest in model_columns_longest_first else None
+        if prefix == "spline_num":
+            # Format: <col>_sp_<k>
+            if "_sp_" in rest:
+                base = rest.rsplit("_sp_", 1)[0]
+                if base in model_columns_longest_first:
+                    return base
+            return None
+        if prefix == "cat":
+            # Format: <col>_<category_value>
+            for col in model_columns_longest_first:
+                if rest.startswith(f"{col}_"):
+                    return col
+            return None
+        return None
+
+    def _format_factor_value(self, api_field: str, raw_value: Any) -> str:
+        spec = FIELDS_BY_NAME.get(api_field)
+        if spec is None:
+            return str(raw_value)
+        if spec.value_type == "category":
+            allowed = self._categorical_values.get(api_field)
+            choices = get_verified_choices(
+                api_field, sorted(allowed, key=str) if allowed else None
+            )
+            str_val = str(raw_value)
+            for code, label in choices:
+                if code == str_val:
+                    return label
+            return str_val
+        if spec.value_type == "number":
+            num = float(raw_value)
+            formatted = str(int(num)) if num.is_integer() else f"{num:g}"
+            return f"{formatted} {spec.unit}" if spec.unit else formatted
+        return str(raw_value).strip()
